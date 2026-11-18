@@ -209,6 +209,7 @@ twins for call sites with proven bounds; rows marked `—` below have none.
 | `Split` | `ErrPrecOutOfRange`, `ErrDivideByZero`, `ErrInexact`, `ErrOverflow` | — |
 | `UnmarshalText`, `UnmarshalJSON` | parse sentinels; JSON `null` into `Decimal` returns `ErrJSONNull` | — |
 | `UnmarshalBinary` | `ErrInvalidBinaryData` | — |
+| `ParsePgNumeric` | `ErrInvalidBinaryData`, `ErrInvalidFloat` (NaN, ±Infinity), `ErrPrecOutOfRange`, `ErrOverflow` | — |
 | `Decimal.Scan`, `NullDecimal.Scan` | parse sentinels, `ErrInvalidFloat`, `ErrScanType`; required `Decimal` also returns `ErrScanNil` | — |
 | `StrictSQLDecimal.Scan`, `StrictNullDecimal.Scan` | parse sentinels, `ErrScanFloat`, `ErrScanType`; required `StrictSQLDecimal` also returns `ErrScanNil` | — |
 | Nil decoder/scanner receiver | `ErrNilReceiver` | — |
@@ -233,6 +234,7 @@ on success and error paths:
 | **exactly 0 with enough `dst` capacity; 1 scratch buffer when more than 64 weights are ranked** | `Allocate`, which ranks only a nonzero total that passed its other checks (ranking can still end in `ErrOverflow`); `Split`, which never ranks |
 | **exactly 0** | Every `Accumulator` method: `Add`, `Sub`, `AddMul`, `Reset`, and the finishers `Sum`, `Div`, and `DivRound`, on success and error |
 | **exactly 0** | Every `WeightedAvg` method: `Add`, `AddTotal`, `Reset`, and the finishers `Total`, `Weight`, `Avg`, and `AvgRound`, on success and error |
+| **exactly 0 in the PostgreSQL binary codec** | `ParsePgNumeric` on every success and error path; `AppendPgNumeric` with `PgNumericMaxLen` spare capacity in `b` |
 | **normally 1** | Uncached multi-byte `String` results; Go may serve a one-byte string from its static table |
 | **exactly 2 in the gated uncached multi-byte case** | `Value`: canonical string plus boxing into `driver.Value` |
 | **exactly 0 when the opt-in cache is enabled and hits** | `String` and valid SQL `Value` paths for cache-window values |
@@ -344,6 +346,81 @@ exact decimal text. Exercise `NUMERIC`/`DECIMAL` schemas, casts, and the actual
 driver protocol in integration tests. Do not bind a nil
 `*StrictSQLDecimal` for a required parameter; `database/sql` converts it to SQL
 NULL without invoking `Value`.
+
+PostgreSQL's binary protocol, which pgx prefers and which its `CopyFrom`
+always uses, sends `NUMERIC` as base-10000 digits (`numeric_send`).
+`ParsePgNumeric` decodes that wire format straight into a `Decimal`, and
+`AppendPgNumeric` encodes one with `dscale` = `Prec()`, byte for byte as
+`numeric_send` does. Neither uses `math/big`: decoding never allocates and
+encoding only grows a `b` that lacks capacity, while pgx's `pgtype.Numeric`
+costs at least one `*big.Int` per value. Decoding returns the canonical value
+that `ParseBytes` returns for the column's text form, so both protocols scan to
+`==` values whenever that rendering fits `ParseBytes`' 200-byte limit; a longer
+one (a `numeric(1000,500)` value, say) fails `ParseBytes` with `ErrMaxStrLen`,
+while `ParsePgNumeric` still decodes it or returns its range sentinel.
+
+Decoding accepts what PostgreSQL's `numeric_recv` accepts: an unsigned digit
+count, zero digits at either end (pgx's encoder writes them), and digits past
+`dscale` places, which `numeric_send` never sends and which are truncated
+toward zero, so `1.2345` sent with `dscale` 2 decodes as `1.23`. What
+`numeric_recv` rejects, a digit of 10000 or more, an unknown sign word, a
+`dscale` above 16383 or a length that disagrees with the digit count, is
+`ErrInvalidBinaryData`, though pgx's `pgtype.Numeric` decodes some of it.
+Binary `NaN` and `±Infinity` return `ErrInvalidFloat`; their text forms fail
+`ParseBytes` with `ErrInvalidFormat`. A value past 128 bits or `MaxPrec` (19)
+fractional digits, which PostgreSQL stores but no `Decimal` holds, returns
+`ErrOverflow` or `ErrPrecOutOfRange`. `AppendPgNumeric` cannot fail and writes
+at most `PgNumericMaxLen` (30) bytes.
+
+The root module takes no pgx dependency. The nested
+[`pgxdecimal`](pgxdecimal/) module, versioned separately, is a pgx v5 codec
+built on these functions: `pgxdecimal.Register` maps `Decimal`, `NullDecimal`,
+`StrictSQLDecimal` and `StrictNullDecimal`, values and pointers, to `numeric`
+on a connection's type map, and their arrays, ranges and multiranges to
+`numeric[]`, `numrange` and `nummultirange`:
+
+```go
+import "github.com/AlexandrosKyriakakis/zerodecimal/pgxdecimal"
+
+config, err := pgxpool.ParseConfig(dsn)
+if err != nil {
+	return err
+}
+config.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+	pgxdecimal.Register(conn.TypeMap())
+	return nil
+}
+```
+
+Its scans allocate nothing, and its encodes only grow pgx's reused buffer. In
+text format (`QueryExecModeExec` and the simple protocol) it reads with
+`ParseBytes` and writes with `AppendFixed` at `Prec()` places rather than
+`AppendText`, which trims trailing zeros: a 1.50 would otherwise reach an
+unconstrained `numeric` column as 1.5 through text but as 1.50 through binary.
+`NaN` and `±Infinity` fail with `ErrInvalidFloat` in both formats, and every
+other Go type, `pgtype.Numeric` included, keeps pgx's own numeric codec.
+
+Another driver, or a pgx codec of your own, uses the functions the same way:
+
+```go
+// Binary scan plan. SQL NULL arrives as src == nil.
+func (scanNumericBinary) Scan(src []byte, dst any) error {
+	if src == nil {
+		return zerodecimal.ErrScanNil // a nullable target sets Valid = false instead
+	}
+	d, err := zerodecimal.ParsePgNumeric(src)
+	if err != nil {
+		return err
+	}
+	*dst.(*zerodecimal.Decimal) = d
+	return nil
+}
+
+// Binary encode plan, appending to pgx's reused buffer.
+func (encodeNumericBinary) Encode(value any, buf []byte) ([]byte, error) {
+	return value.(zerodecimal.Decimal).AppendPgNumeric(buf), nil
+}
+```
 
 ## Benchmarks
 
@@ -574,7 +651,10 @@ ported component is float formatting:
 
 shopspring/decimal and quagmt/udecimal serve as correctness oracles; the
 comparative benchmark harness additionally measures against jokruger/dec128,
-govalues/decimal, alpacadecimal, and ericlagergren/decimal.
+govalues/decimal, alpacadecimal, and ericlagergren/decimal. The PostgreSQL
+NUMERIC tests port vectors from jackc/pgx's own (MIT; full notice in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and `pgxdecimal` checks the
+codec against pgx's `pgtype.Numeric` in both directions.
 
 ## License
 
