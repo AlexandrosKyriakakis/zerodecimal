@@ -50,6 +50,12 @@
 // sum, or remainder to a caller-selected scale and RoundingMode. Use these
 // APIs for calculations whose loss policy must be explicit.
 //
+// RoundTo applies a RoundingMode chosen at run time to a Decimal that already
+// exists, such as the result of a legacy operation, and returns exactly what
+// the named Round, RoundBank, RoundUp, RoundDown, RoundCeil, or RoundFloor
+// returns for that mode. Like any later rounding, it cannot recover digits an
+// earlier truncation discarded. Its only error is ErrInvalidRoundingMode, and
+// MustRoundTo is its panicking twin.
 // Allocate and Split divide a total into shares at a caller-selected scale
 // that sum exactly to the total, by the largest-remainder method; rounding
 // each share separately can lose or add units.
