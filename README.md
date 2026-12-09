@@ -372,8 +372,35 @@ fractional digits, which PostgreSQL stores but no `Decimal` holds, returns
 `ErrOverflow` or `ErrPrecOutOfRange`. `AppendPgNumeric` cannot fail and writes
 at most `PgNumericMaxLen` (30) bytes.
 
-The root module takes no pgx dependency. A pgx codec, or another driver, uses
-the functions like this:
+The root module takes no pgx dependency. The nested
+[`pgxdecimal`](pgxdecimal/) module, versioned separately, is a pgx v5 codec
+built on these functions: `pgxdecimal.Register` maps `Decimal`, `NullDecimal`,
+`StrictSQLDecimal` and `StrictNullDecimal`, values and pointers, to `numeric`
+on a connection's type map, and their arrays, ranges and multiranges to
+`numeric[]`, `numrange` and `nummultirange`:
+
+```go
+import "github.com/AlexandrosKyriakakis/zerodecimal/pgxdecimal"
+
+config, err := pgxpool.ParseConfig(dsn)
+if err != nil {
+	return err
+}
+config.AfterConnect = func(_ context.Context, conn *pgx.Conn) error {
+	pgxdecimal.Register(conn.TypeMap())
+	return nil
+}
+```
+
+Its scans allocate nothing, and its encodes only grow pgx's reused buffer. In
+text format (`QueryExecModeExec` and the simple protocol) it reads with
+`ParseBytes` and writes with `AppendFixed` at `Prec()` places rather than
+`AppendText`, which trims trailing zeros: a 1.50 would otherwise reach an
+unconstrained `numeric` column as 1.5 through text but as 1.50 through binary.
+`NaN` and `±Infinity` fail with `ErrInvalidFloat` in both formats, and every
+other Go type, `pgtype.Numeric` included, keeps pgx's own numeric codec.
+
+Another driver, or a pgx codec of your own, uses the functions the same way:
 
 ```go
 // Binary scan plan. SQL NULL arrives as src == nil.
@@ -626,7 +653,8 @@ shopspring/decimal and quagmt/udecimal serve as correctness oracles; the
 comparative benchmark harness additionally measures against jokruger/dec128,
 govalues/decimal, alpacadecimal, and ericlagergren/decimal. The PostgreSQL
 NUMERIC tests port vectors from jackc/pgx's own (MIT; full notice in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)), and `pgxdecimal` checks the
+codec against pgx's `pgtype.Numeric` in both directions.
 
 ## License
 

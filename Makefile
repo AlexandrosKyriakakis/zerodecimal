@@ -41,14 +41,28 @@ test-32bit-compile:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm go test -c -o /dev/null .
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm go test -c -o /dev/null ./zdbig
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm go vet ./...
+	cd pgxdecimal && CGO_ENABLED=0 GOOS=linux GOARCH=386 go test -c -o /dev/null . && CGO_ENABLED=0 GOOS=linux GOARCH=386 go vet ./...
 
 test-matrix: test-tags test-32bit-compile
+
+# The pgx codec is the nested pgxdecimal module, which the ./... runs above
+# never enter: vet, race tests, then its alloc gates without race. Set
+# ZD_PG_DSN to a local throwaway PostgreSQL to add its integration tests.
+# Until the zerodecimal version pgxdecimal/go.mod requires (v1.2.0) is
+# tagged, test-pgx and the pgxdecimal lines of lint and test-32bit-compile
+# need a local workspace (go.work, not committed) with a replace for it:
+#   go work init . ./pgxdecimal
+#   go work edit -replace github.com/AlexandrosKyriakakis/zerodecimal@v1.2.0=./
+.PHONY: test-pgx
+test-pgx:
+	cd pgxdecimal && go vet ./... && go test -race -count=1 ./... && go test -run '^Test.*Alloc' -count=1 ./...
 
 # Single test: go test -run 'TestParse/empty_string' .
 # Single subtest under race: go test -race -run 'TestRoundBank/tie_negative' .
 
 lint:
 	golangci-lint run --config=.golangci.yaml ./...
+	cd pgxdecimal && golangci-lint run --config=../.golangci.yaml ./...
 
 cover: test-race
 	go tool cover -html=coverage.out

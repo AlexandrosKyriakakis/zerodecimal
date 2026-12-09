@@ -53,10 +53,12 @@ is credited here for completeness: <https://github.com/jk-jeon/dragonbox>.
 
 ## pgx — PostgreSQL NUMERIC test vectors
 
-`TestParsePgNumericPgxVectors` in `pgnumeric_test.go` is ported from the
-binary NUMERIC tests of jackc/pgx v5 (`pgtype/numeric_test.go` and
-`pgtype/numeric_malformed_test.go`, <https://github.com/jackc/pgx>). No pgx
-code is copied into the library source, and the module does not depend on pgx.
+`TestParsePgNumericPgxVectors` in `pgnumeric_test.go` and the vectors in
+`pgxdecimal/pgx_test.go` are ported from the binary NUMERIC tests of jackc/pgx
+v5 (`pgtype/numeric_test.go` and `pgtype/numeric_malformed_test.go`,
+<https://github.com/jackc/pgx>). No pgx code is copied into either module's
+library source; `pgxdecimal` depends on pgx as a regular Go module and
+carries this notice in its own `pgxdecimal/THIRD_PARTY_NOTICES.md`.
 
 pgx is distributed under the following MIT license:
 

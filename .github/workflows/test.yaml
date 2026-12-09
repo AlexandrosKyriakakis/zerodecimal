@@ -146,6 +146,94 @@ jobs:
       - name: Vet 32-bit build
         run: go vet ./...
 
+  # The pgx codec is a nested module, so the root module's ./... runs never
+  # enter it. Its go.mod requires a tagged zerodecimal release with no
+  # replace directive; this job tests it in a workspace against the source
+  # at HEAD. The workspace replace pins the required version onto ./, since
+  # go still reads that version's go.mod before it is tagged.
+  pgxdecimal-module:
+    name: pgxdecimal (${{ matrix.go }})
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.26.11', stable]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+        env:
+          POSTGRES_PASSWORD: zd
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      ZD_PG_DSN: postgres://postgres:zd@127.0.0.1:5432/postgres?sslmode=disable
+    defaults:
+      run:
+        working-directory: pgxdecimal
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Create workspace
+        working-directory: .
+        run: |
+          go work init . ./pgxdecimal
+          version=$(go mod edit -json pgxdecimal/go.mod | jq -r '.Require[] | select(.Path == "github.com/AlexandrosKyriakakis/zerodecimal") | .Version')
+          go work edit -replace "github.com/AlexandrosKyriakakis/zerodecimal@${version}=./"
+      - name: Vet pgxdecimal
+        run: go vet ./...
+      - name: Test pgxdecimal with integration (race)
+        run: go test -race -count=1 ./...
+      - name: Test pgxdecimal allocations (no race)
+        run: go test -run '^Test.*Alloc' -count=1 ./...
+      - name: Test pgxdecimal build tags
+        run: |
+          for tags in zerodecimal_prec9 zerodecimal_prec12 zerodecimal_strcache zerodecimal_prec9,zerodecimal_strcache; do
+            echo "==> $tags"
+            go test -tags="$tags" -count=1 ./...
+          done
+      - name: Test pgxdecimal on linux/386
+        env:
+          GOARCH: '386'
+          CGO_ENABLED: '0'
+        run: go test -count=1 ./... && go vet ./...
+      - name: Lint pgxdecimal
+        if: matrix.go == '1.26.11'
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.11.3
+          working-directory: pgxdecimal
+      - name: Scan pgxdecimal
+        if: matrix.go == '1.26.11'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 -test ./...
+
+  # pgxdecimal as a consumer builds it: outside a workspace, against the
+  # zerodecimal version its go.mod requires. It fails until that version is
+  # tagged and its go.sum entry is added.
+  pgxdecimal-release:
+    name: pgxdecimal against required zerodecimal
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+    defaults:
+      run:
+        working-directory: pgxdecimal
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.26.11'
+      - name: Verify module
+        run: go mod verify
+      - name: Test pgxdecimal (race)
+        run: go test -race -count=1 ./...
+
   benchmark-module:
     name: benchmark module smoke
     runs-on: ubuntu-latest
